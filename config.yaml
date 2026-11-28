@@ -1,0 +1,69 @@
+name: kvm-vsocket
+machine: pc-q35-8.0
+memory_mib: 4096
+vcpus: 2
+# Cato Option B firmware. Omit this block to use these same defaults.
+firmware:
+  loader: /usr/share/OVMF/OVMF_CODE_4M.fd
+  nvram_template: /usr/share/OVMF/OVMF_VARS_4M.fd
+
+# Set the path to the downloaded, unused Cato QCOW2 on this Ubuntu host.
+image_source: /home/ubuntu/vsocket/vsocket.qcow2
+# Replace null with the quoted CMA site serial, including its dashes.
+serial: null
+# Optional first-boot settings written to the vSocket user-data TOML.
+# Omit seed_network to use the vSocket's defaults.
+# EXAMPLE: uncomment for LAN1 bootstrap after confirming
+# that 192.168.200.20 is available for the vSocket.
+# Set the same Native Range and Local IP in CMA for the registered site.
+# seed_network:
+#   LAN1:
+#     addressing_type: Static
+#     address: 192.168.200.20
+#     netmask: 255.255.255.192
+
+# The installer requests sudo for VM lifecycle operations and stages both files here.
+storage_dir: /var/lib/libvirt/images
+
+# WAN1 and LAN1 are required. MGMT and WAN2 are optional.
+# WAN1 and WAN2 use NAT. LAN1 connects through a Linux bridge. MGMT is isolated.
+# If LAN1's bridge is missing, the installer creates it with a separate Netplan file.
+# Existing host bridges and networks are reused.
+interfaces:
+  wan1:
+    libvirt:
+      name: kvm-wan1
+      dhcp_pool:
+        start: 192.168.50.50
+        end: 192.168.50.200
+    bridge:
+      name: kvmwan1
+      host_ipv4: 192.168.50.1/24  # Ubuntu bridge IP and WAN1 guest gateway
+    host:
+      uplink_nic: ens3
+
+  lan1:
+    libvirt:
+      name: kvm-lan1
+    bridge:
+      name: kvmlan1
+      # Host IPv4 to put on an installer-created bridge or check on an existing one.
+      expected_host_ipv4: 192.168.200.19/26
+    host:
+      bridge_port: ens4
+
+  mgmt:
+    libvirt:
+      name: kvm-mgmt
+      dhcp_pool:
+        start: 192.168.60.50
+        end: 192.168.60.99
+    bridge:
+      name: kvmmgmt
+      host_ipv4: 192.168.60.1/24  # Ubuntu management bridge IP
+
+# If WAN2 is needed, use the same layout as WAN1 with its own network,
+# bridge, subnet, and uplink NIC.
+
+# Use null to omit file logging. The -console option requires a log path.
+console_log: /var/log/libvirt/qemu/kvm-vsocket-serial0.log

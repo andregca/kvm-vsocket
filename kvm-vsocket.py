@@ -27,7 +27,7 @@ except ImportError:
 URI = "qemu:///system"
 VIRSH = ["virsh", "--connect", URI]
 LOG_DIR = Path("/var/log/libvirt/qemu")
-DEFAULT_LOG_NAME = "{vm_name}-serial0.log"
+DEFAULT_LOG_NAME = "{vm_name}.log"
 NET_DIR = Path("/sys/class/net")
 NETPLAN_DIR = Path("/etc/netplan")
 NETWORK_ACTIONS = ("network-create", "network-status", "network-show", "network-destroy")

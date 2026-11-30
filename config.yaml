@@ -65,5 +65,10 @@ interfaces:
 # If WAN2 is needed, use the same layout as WAN1 with its own network,
 # bridge, subnet, and uplink NIC.
 
-# Use null to omit file logging. The -console option requires a log path.
-console_log: /var/log/libvirt/qemu/kvm-vsocket-serial0.log
+# Serial console logging. Set enable to false to omit file logging;
+# the -console option requires it. log_name accepts {vm_name}, which is
+# replaced with the top-level "name" above (kvm-vsocket here).
+console_log:
+  enable: true
+  log_dir: /var/log/libvirt/qemu
+  log_name: "{vm_name}.log"

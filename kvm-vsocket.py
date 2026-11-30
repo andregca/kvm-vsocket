@@ -27,6 +27,7 @@ except ImportError:
 URI = "qemu:///system"
 VIRSH = ["virsh", "--connect", URI]
 LOG_DIR = Path("/var/log/libvirt/qemu")
+DEFAULT_LOG_NAME = "{vm_name}-serial0.log"
 NET_DIR = Path("/sys/class/net")
 NETPLAN_DIR = Path("/etc/netplan")
 NETWORK_ACTIONS = ("network-create", "network-status", "network-show", "network-destroy")
@@ -106,10 +107,22 @@ def log_path(config):
     value = config.get("console_log")
     if value is None:
         return None
-    path = absolute_path(value, "console_log")
-    if path.parent != LOG_DIR or not NAME.fullmatch(path.name) or path.suffix != ".log":
-        raise ConfigError(f"console_log must name a .log file directly under {LOG_DIR}")
-    return path
+    section = mapping(value, ("enable",), ("log_dir", "log_name"), "console_log")
+    if not isinstance(section["enable"], bool):
+        raise ConfigError("console_log.enable must be true or false")
+    if not section["enable"]:
+        return None
+    log_dir = absolute_path(section.get("log_dir", str(LOG_DIR)), "console_log.log_dir")
+    template = section.get("log_name", DEFAULT_LOG_NAME)
+    if not isinstance(template, str):
+        raise ConfigError("console_log.log_name must be a string")
+    try:
+        log_name = template.format(vm_name=checked_name(config["name"], "name"))
+    except (KeyError, IndexError, ValueError) as error:
+        raise ConfigError(f"console_log.log_name only supports the {{vm_name}} placeholder: {error}")
+    if not NAME.fullmatch(log_name) or log_name.endswith("/"):
+        raise ConfigError("console_log.log_name must be a file name using letters, numbers, dots, underscores or dashes")
+    return log_dir / log_name
 
 
 def log_stat(path):
@@ -515,8 +528,8 @@ def validate_install(config, name, log, source, *, check_networks=True):
     if not stat.S_ISREG(details.st_mode) or not details.st_size:
         raise ConfigError(f"image_source must be an existing, nonempty regular file: {source}")
     if log:
-        if not LOG_DIR.is_dir():
-            raise ConfigError(f"Console log directory is missing: {LOG_DIR}")
+        if not log.parent.is_dir():
+            raise ConfigError(f"Console log directory is missing: {log.parent}")
         if log_stat(log) is not None and log.samefile(source):
             raise ConfigError("console_log must be separate from image_source")
 
@@ -1121,7 +1134,7 @@ def status(name, state):
 
 def console_command(log):
     if log is None:
-        raise ConfigError("Set console_log in the YAML file to follow the console log")
+        raise ConfigError("Set console_log.enable to true in the YAML file to follow the console log")
     return ["tail", "-f", "--", str(log)]
 
 

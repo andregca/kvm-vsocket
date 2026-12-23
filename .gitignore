@@ -6,6 +6,7 @@ __pycache__/
 user-data
 *.log
 *.zip
+.DS_Store
 
 # Private deployment settings and CMA serial
 /config.yaml

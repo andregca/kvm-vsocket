@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.local.yaml
+*.iso
+*.qcow2
+user-data
+*.log
+*.zip
+
+# Private deployment settings and CMA serial
+/config.yaml

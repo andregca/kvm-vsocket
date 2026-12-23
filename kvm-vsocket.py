@@ -95,8 +95,12 @@ def read_config(path):
         contents = stream.read(65537)
     if len(contents) > 65536:
         raise ConfigError("Configuration exceeds 64 KiB")
+    try:
+        parsed = yaml.load(contents, Loader=ConfigLoader)
+    except yaml.YAMLError:
+        raise ConfigError("Invalid YAML in configuration (contents withheld)") from None
     return mapping(
-        yaml.load(contents, Loader=ConfigLoader),
+        parsed,
         ("name",), ("machine", "memory_mib", "vcpus", "disk_image", "seed_iso",
                     "interfaces", "console_log", "storage_dir", "image_source", "serial", "firmware", "seed_network"),
         "configuration",
@@ -183,13 +187,22 @@ def parse_interfaces(raw):
         bridges.add(bridge)
         if role == "lan1":
             if "expected_host_bridge_ipv4" in entry:
-                ipv4_with_prefix(entry["expected_host_bridge_ipv4"], f"{role}.bridge.expected_host_ipv4")
+                host = ipv4_with_prefix(entry["expected_host_bridge_ipv4"], f"{role}.bridge.expected_host_ipv4")
+                if host.ip in (host.network.network_address, host.network.broadcast_address):
+                    raise ConfigError("lan1: invalid host bridge address")
+                subnet = host.network
+            else:
+                subnet = None
         else:
             subnet = validate_dhcp(entry, role)
+        if subnet is not None:
             if any(subnet.overlaps(other) for other in subnets):
                 raise ConfigError(f"{role}: host bridge subnet {subnet} overlaps another configured network")
             subnets.append(subnet)
         interfaces.append({"role": role, **entry})
+    port = next(item["host_bridge_port"] for item in interfaces if item["role"] == "lan1")
+    if any(item.get("host_uplink_nic") == port for item in interfaces):
+        raise ConfigError(f"LAN bridge port {port} cannot also be a WAN uplink")
     return interfaces
 
 
@@ -285,6 +298,13 @@ def forwarding_command(entry):
     test = "not(forward)" if mode == "isolated" else f"forward/@mode='{mode}'"
     if uplink := entry.get("host_uplink_nic"):
         test += f" and (forward/@dev='{uplink}' or forward/interface/@dev='{uplink}')"
+    if mode != "bridge":
+        host = ipaddress.IPv4Interface(entry["host_bridge_ipv4"])
+        first, last = entry["guest_dhcp_start"], entry["guest_dhcp_end"]
+        ipv4 = "ip[not(@family) or @family='ipv4']"
+        test += (f" and count({ipv4})=1 and {ipv4}[@address='{host.ip}'"
+                 f" and (@prefix='{host.network.prefixlen}' or @netmask='{host.netmask}')"
+                 f" and count(dhcp/range)=1 and dhcp/range[@start='{first}' and @end='{last}']]")
     return [*VIRSH, "net-dumpxml", "--xpath", f"/network[{test}]/name", entry["libvirt_network"]]
 
 
@@ -355,7 +375,9 @@ def validate_host_link(entry, bridge):
     if member.read_text(encoding="ascii").strip() != BR_STATE_FORWARDING:
         raise bridge_help(entry, bridge, f"{port} is not in the forwarding state on {bridge}; check bridge/STP state")
     if global_addresses(port):
-        raise bridge_help(entry, bridge, f"{port} still has a host IP address")
+        raise ConfigError(f"{port} still has a global address. Check ip address show dev {port} and "
+                          f"independent DHCP clients. Keep host addresses on {bridge} and verify WAN "
+                          "and SSH access before changing networking.")
     if address := entry.get("expected_host_bridge_ipv4"):
         if ipaddress.IPv4Interface(address) not in global_addresses(bridge):
             raise bridge_help(entry, bridge, f"the expected host bridge IP {address} is missing")
@@ -367,7 +389,10 @@ def validate_forwarding(entry):
     mode = forward_mode(entry)
     uplink = entry.get("host_uplink_nic")
     expected = f"{mode} via {uplink}" if uplink else mode
-    if not run(command, capture=True).stdout.strip():
+    if mode != "bridge":
+        expected += (f" with {entry['host_bridge_ipv4']} and DHCP "
+                     f"{entry['guest_dhcp_start']}–{entry['guest_dhcp_end']}")
+    if run(command, capture=True).stdout.strip() != f"<name>{network}</name>":
         inspect = shlex.join([*VIRSH, "net-dumpxml", network])
         raise ConfigError(f"{role}: {network} is not configured for {expected}. Inspect it with {inspect}.")
     if port := entry.get("host_bridge_port"):
@@ -375,9 +400,66 @@ def validate_forwarding(entry):
     return expected
 
 
-def validate_networks(interfaces):
+def warn_dhcp_clients(port, proc=Path("/proc")):
+    # Never display process arguments. An unscoped client may acquire a lease later.
+    devices = {path.name for path in NET_DIR.iterdir()}
+    for task in proc.glob("[0-9]*"):
+        try:
+            client = (task / "comm").read_text(errors="replace").strip()
+            if client not in {"dhclient", "dhcpcd", "udhcpc"}:
+                continue
+            args = (task / "cmdline").read_bytes().decode(errors="replace").split("\0")[1:]
+        except OSError:
+            continue
+        targets = devices.intersection(args)
+        if not targets or port in targets or f"-i{port}" in args:
+            print(f"Warning: {client} PID {task.name} may configure {port}. "
+                  "Verify DHCP scope and ownership before proceeding.", file=sys.stderr)
+
+
+def check_lan(config, interfaces, *, preflight=False):
+    lan = next(item for item in interfaces if item["role"] == "lan1")
+    bridge, port = lan["linux_bridge"], lan["host_bridge_port"]
+    guest = next((item["address"] for item in seed_network_settings(config)
+                  if item["name"] == "LAN1" and item["addressing_type"] == "Static"), None)
+    if preflight:
+        warn_dhcp_clients(port)
+    if guest:
+        links = json.loads(run(["ip", "-j", "-4", "address", "show"], capture=True).stdout)
+        for link in links:
+            if any(addr.get("local") == guest for addr in link.get("addr_info", [])):
+                raise ConfigError(f"Guest LAN1 IP {guest} already belongs to host device {link['ifname']}")
+    if preflight:
+        return
+    host = lan.get("expected_host_bridge_ipv4")
+    if host:
+        subnet = ipaddress.IPv4Interface(host).network
+        routes = json.loads(run(["ip", "-j", "-4", "route", "show", "table", "main"], capture=True).stdout)
+        connected = False
+        for route in routes:
+            dst = route.get("dst", "default")
+            if dst == "default" or not ipaddress.IPv4Network(dst).subnet_of(subnet):
+                continue
+            if route.get("dev") != bridge or route.get("gateway") or route.get("type", "unicast") != "unicast":
+                raise ConfigError(f"Conflicting LAN route for {dst}. Inspect ip -4 route show table main")
+            if dst == str(subnet):
+                connected = True
+        if not connected:
+            raise ConfigError(f"Missing direct LAN route for {subnet} on {bridge}")
+        if guest:
+            result = json.loads(run(["ip", "-j", "-4", "route", "get", guest], capture=True).stdout)
+            source = str(ipaddress.IPv4Interface(host).ip)
+            if (not result or result[0].get("dev") != bridge or result[0].get("gateway")
+                    or result[0].get("prefsrc", source) != source):
+                raise ConfigError(f"Expected a direct route to {guest} via {bridge} from {source}. Inspect ip -4 rule show")
+
+
+def validate_networks(interfaces, config, *, prechecked=False):
+    if not prechecked:
+        warn_dhcp_clients(interfaces[1]["host_bridge_port"])
     for entry in interfaces:
         validate_host_link(entry, entry["linux_bridge"])
+    check_lan(config, interfaces)
     bridges = set()
     defined = set(network_list("--all", "--name"))
     for entry in interfaces:
@@ -445,6 +527,11 @@ def seed_network_settings(config):
             else:
                 mapping(item, ("addressing_type", *address_keys, *uplink_keys), ("secondary_dns",), label)
             validate_seed_static(item, attached[name], label)
+            if name == "LAN1":
+                lan = ipaddress.IPv4Network(f"{item['address']}/{item['netmask']}", strict=False)
+                for role, entry in attached.items():
+                    if role != name and lan.overlaps(ipaddress.IPv4Interface(entry["host_bridge_ipv4"]).network):
+                        raise ConfigError(f"Static LAN1 subnet overlaps {role}")
         else:
             raise ConfigError(f"{label}.addressing_type must be Static or DHCP")
         settings.append({"name": name, **item})
@@ -530,14 +617,14 @@ def validate_install(config, name, log, source, *, check_networks=True):
     if log:
         if not log.parent.is_dir():
             raise ConfigError(f"Console log directory is missing: {log.parent}")
-        if log_stat(log) is not None and log.samefile(source):
-            raise ConfigError("console_log must be separate from image_source")
+        if log_stat(log) is not None:
+            raise ConfigError(f"Preserving existing console log {log}. Archive it or choose a new log_name.")
 
     interfaces = parse_interfaces(config.get("interfaces"))
     if name in guest_list("--all", "--name"):
         raise ConfigError(f"VM {name} already exists. Inspect it with {shlex.join([*VIRSH, 'dominfo', name])}")
     if check_networks:
-        validate_networks(interfaces)
+        validate_networks(interfaces, config)
     validate_source_image(source)
 
 
@@ -668,8 +755,8 @@ def create_socket(config, name, log, storage, state):
         disk.chmod(0o600)
         generate_seed(seed, user_data)
         directory.chmod(0o711)
-        if log is not None:
-            log.unlink(missing_ok=True)
+        if log is not None and os.path.lexists(log):
+            raise ConfigError(f"Preserving existing console log {log}")
         with staging_pool(domain_uuid, directory):
             run(args, timeout=600)
         info = virsh_info("dominfo", domain_uuid)
@@ -837,6 +924,7 @@ def provision_host_bridge(entry, storage, name):
         raise bridge_help(entry, bridge, f"{port} has host addresses that the installer cannot move "
                           "from the current YAML; preserve them in a manual bridge setup")
     data = {"bridge": bridge, "port": port, "original_had_ipv4": any(ip.version == 4 for ip in before),
+            "original_addresses": sorted(map(str, before)),
             "yaml": bridge_netplan(entry, bridge)}
     write_private(record, json.dumps(data) + "\n")
     write_private(path, data["yaml"])
@@ -858,11 +946,15 @@ def restore_host_bridge(storage, name):
     if not os.path.lexists(record):
         return
     data = mapping(json.loads(read_private(record, 65536)),
-                   ("bridge", "port", "original_had_ipv4", "yaml"), (), "host bridge rollback record")
+                   ("bridge", "port", "original_had_ipv4", "yaml"), ("original_addresses",), "host bridge rollback record")
     bridge = checked_name(data["bridge"], "recorded Linux bridge", limit=15)
     port = checked_name(data["port"], "recorded bridge port", limit=15)
     if not isinstance(data["yaml"], str) or type(data["original_had_ipv4"]) is not bool:
         raise ConfigError(f"Invalid host bridge rollback record {record}")
+    original = data.get("original_addresses")
+    if original is not None and not isinstance(original, list):
+        raise ConfigError(f"Invalid address snapshot in {record}")
+    expected = {ipv4_with_prefix(value, "original address") for value in original or []}
     had_file = os.path.lexists(path)
     if had_file and (path.is_symlink() or read_private(path, 65536) != data["yaml"]):
         raise ConfigError(f"{path} was changed; preserving it and the rollback record")
@@ -892,18 +984,20 @@ def restore_host_bridge(storage, name):
         raise
     if (NET_DIR / bridge).exists() or (NET_DIR / port / "master").exists():
         raise ConfigError(f"Unable to verify rollback of {bridge}; kept the record at {record}")
-    if data["original_had_ipv4"]:
+    if original is not None or data["original_had_ipv4"]:
         for attempt in range(25):
-            if any(ip.version == 4 for ip in global_addresses(port)):
+            actual = {ip for ip in global_addresses(port) if ip.version == 4}
+            restored = actual == expected if original is not None else bool(actual)
+            if restored:
                 break
             if attempt != 24:
                 time.sleep(1)
         else:
-            raise ConfigError(f"Previous Netplan configuration was reapplied, but {port} has not "
-                              f"regained IPv4. Check its original DHCP/static configuration; "
+            raise ConfigError(f"Previous Netplan configuration was reapplied, but {port} does not "
+                              f"match its original IPv4 configuration. Check its original DHCP/static configuration; "
                               f"the rollback record remains at {record}.")
     record.unlink()
-    print(f"Restored the previous host configuration for {port}.")
+    print(f"Reapplied Netplan for {port}. Verify routes and connectivity before continuing.")
 
 
 def owned_network_records(storage, name):
@@ -913,6 +1007,7 @@ def owned_network_records(storage, name):
 
 def provision_networks(config, name, storage):
     interfaces = parse_interfaces(config.get("interfaces"))
+    check_lan(config, interfaces, preflight=True)
     defined_networks = set(network_list("--all", "--name"))
     missing_host_bridge = None
     for entry in interfaces:
@@ -967,7 +1062,7 @@ def provision_networks(config, name, storage):
             run([*VIRSH, "net-start", network_uuid])
         if info.get("Autostart") != "yes":
             run([*VIRSH, "net-autostart", network_uuid])
-    validate_networks(interfaces)
+    validate_networks(interfaces, config, prechecked=True)
 
 
 def ensure_networks(config, name, storage):
@@ -1057,6 +1152,18 @@ def report_section(title, command):
     return output
 
 
+def network_report(interfaces):
+    yield from HOST_NETWORK_REPORT
+    yield "IPv4 neighbors (ARP)", ["ip", "-4", "neigh", "show"]
+    yield "Bridge forwarding database", ["bridge", "fdb", "show"]
+    yield "IPv4 forwarding", ["sysctl", "net.ipv4.ip_forward"]
+    lan = next(entry for entry in interfaces if entry["role"] == "lan1")
+    for device in ("all", lan["linux_bridge"], lan["host_bridge_port"]):
+        yield f"IPv4 settings for {device}", ["sysctl", *(
+            f"net/ipv4/conf/{device}/{key}" for key in
+            ("forwarding", "proxy_arp", "send_redirects", "accept_redirects", "rp_filter"))]
+
+
 def network_show(config, name):
     interfaces = parse_interfaces(config.get("interfaces"))
     roles = {entry["libvirt_network"]: entry["role"] for entry in interfaces}
@@ -1066,7 +1173,8 @@ def network_show(config, name):
         print("\n=== Configured first-boot vSocket IP settings ===")
         print(yaml.safe_dump(settings, sort_keys=False).rstrip())
 
-    for title, command in HOST_NETWORK_REPORT:
+    warn_dhcp_clients(interfaces[1]["host_bridge_port"])
+    for title, command in network_report(interfaces):
         report_section(title, command)
 
     defined = report_section("Defined libvirt networks", [*VIRSH, "net-list", "--all", "--name"])
@@ -1103,8 +1211,8 @@ def network_show(config, name):
 
 
 def preview_network_show(config, name):
-    parse_interfaces(config.get("interfaces"))
-    for _, command in HOST_NETWORK_REPORT:
+    interfaces = parse_interfaces(config.get("interfaces"))
+    for _, command in network_report(interfaces):
         print_command(command)
     print_command([*VIRSH, "net-list", "--all", "--name"])
     print_command([*VIRSH, "net-list", "--name"])
@@ -1160,8 +1268,17 @@ def print_command(args):
 
 
 def preview_networks(config):
+    interfaces = parse_interfaces(config.get("interfaces"))
+    print("# Inspect visible DHCP clients in /proc for possible LAN port leases.")
+    for item in seed_network_settings(config):
+        if item["name"] == "LAN1" and item["addressing_type"] == "Static":
+            print_command(["ip", "-j", "-4", "address", "show"])
+            if "expected_host_bridge_ipv4" in interfaces[1]:
+                print_command(["ip", "-j", "-4", "route", "get", item["address"]])
+    if "expected_host_bridge_ipv4" in interfaces[1]:
+        print_command(["ip", "-j", "-4", "route", "show", "table", "main"])
     print_command([*VIRSH, "net-list", "--all", "--name"])
-    for entry in parse_interfaces(config.get("interfaces")):
+    for entry in interfaces:
         print_command([*VIRSH, "net-info", entry["libvirt_network"]])
         print_command(forwarding_command(entry))
 
@@ -1263,8 +1380,7 @@ def preview(action, config, name, storage, state, force, xml_preview):
         print_command(["chmod", "600", "--", str(disk), str(seed)])
         print_command(["chmod", "711", "--", str(directory)])
         if log:
-            print("# The installer unlinks any previous console log before starting the VM.")
-            print_command(["rm", "-f", "--", str(log)])
+            print(f"# Refuse creation if console log {log} already exists.")
         print_command(pool_create_command(domain_uuid, directory))
         print_command(install_command(config, name, log, disk, seed, domain_uuid=domain_uuid))
         print_command(pool_destroy_command(domain_uuid))
@@ -1343,7 +1459,7 @@ def main():
         elif action == "console":
             show_console(log_path(config), options)
         elif action == "check-network":
-            validate_networks(parse_interfaces(config.get("interfaces")))
+            validate_networks(parse_interfaces(config.get("interfaces")), config)
         elif action == "status":
             status(name, state)
         elif action == "network-status":

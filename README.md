@@ -1,12 +1,75 @@
 # Cato KVM vSocket Installer
 
-Deploy a single Cato vSocket on Ubuntu using KVM and libvirt. After you configure the host interfaces and site details, `./kvm-vsocket.py create` sets up missing networks, copies the vendor disk, builds the first-boot seed ISO and starts the VM with autostart enabled.
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+![Python 3](https://img.shields.io/badge/Python-3-3776AB?logo=python&logoColor=white)
+![Ubuntu 26.04](https://img.shields.io/badge/Ubuntu-26.04-E95420?logo=ubuntu&logoColor=white)
+![KVM](https://img.shields.io/badge/KVM-005A9C?logo=linux&logoColor=white)
+![QEMU](https://img.shields.io/badge/QEMU-FF6600?logo=qemu&logoColor=white)
+![libvirt](https://img.shields.io/badge/libvirt-445566)
 
-[Prerequisites](#before-you-start) · [Quick start](#quick-start) · [Configuration](#configuration) · [Commands](#commands) · [Troubleshooting](#troubleshooting) · [Teardown](#teardown)
+Deploy a **Cato KVM vSocket** on Ubuntu with one command. The Python installer prepares the guest disk and first-boot media, configures libvirt networks and starts the VM with autostart enabled.
 
-**Using IBM Cloud VPC?** Start with the [deployment guide](docs/ibm-cloud.md) to review nested virtualization support and network requirements. The [lab results](docs/ibm-cloud-lab.md) cover one tested deployment.
+Developed for a nested KVM deployment on **IBM Cloud VPC**, the installer is designed for reuse on compatible Ubuntu KVM hosts. See the [IBM Cloud guide](docs/ibm-cloud.md) for platform requirements and the [lab results](docs/ibm-cloud-lab.md) for the tested configuration.
 
-This community installer is unofficial and unsupported by Cato Networks. See the [official Cato KVM deployment guide](https://knowledge.catonetworks.com/docs/configuring-a-kvm-vsocket-site) for vendor guidance.
+> **Community project.** This unofficial installer is unsupported by Cato Networks. Follow the [official Cato KVM deployment guide](https://knowledge.catonetworks.com/docs/configuring-a-kvm-vsocket-site) for vendor requirements.
+
+## Contents
+
+- [Features](#features)
+- [Architecture](#architecture)
+- [Prerequisites](#before-you-start)
+- [Quick start](#quick-start)
+- [Configuration](#configuration)
+- [Network management](#network-management)
+- [Commands](#commands)
+- [Deployment verification](#deployment-verification)
+- [Deploying on IBM Cloud](#deploying-on-ibm-cloud)
+- [Troubleshooting](#troubleshooting)
+- [Teardown](#teardown)
+- [Tests](#tests)
+- [Security notes](#security-notes)
+- [Repository layout](#repository-layout)
+- [Author and license](#author-and-license)
+
+## Features
+
+| Task | What the installer does |
+| --- | --- |
+| **Preview** | Print the command plan or generate domain XML before first boot |
+| **Provision networks** | Reuse compatible networks and bridges or create missing ones |
+| **Deploy** | Copy the vendor QCOW2, build the registration ISO and start the guest |
+| **Verify** | Check bridge membership, IP ownership, routes and DHCP configuration |
+| **Diagnose** | Show network state, DHCP leases and the guest serial console |
+| **Remove** | Use ownership records to identify the VM, media and networks for cleanup |
+
+## Architecture
+
+The vSocket runs as a guest on Ubuntu. WAN1 uses NAT for Internet access. LAN1 connects to a dedicated host port through a Linux bridge. MGMT and WAN2 are optional.
+
+```mermaid
+flowchart LR
+    subgraph host["Ubuntu KVM host"]
+        subgraph guest["Cato vSocket"]
+            W1["WAN1"]
+            L1["LAN1"]
+            M["MGMT"]
+            W2["WAN2"]
+        end
+        W1 --- NAT["kvmwan1 · NAT"]
+        L1 --- BR["kvmlan1 · Bridge"]
+        M -.- ISO["kvmmgmt · Isolated"]
+        ISO -.- ADMIN["Host management"]
+        W2 -.- NAT2["Separate NAT network"]
+    end
+    NAT ---|ens3| NET["Internet"]
+    NET --- CLOUD["Cato Cloud"]
+    BR ---|ens4| LAN["Local network"]
+    NAT2 -.- UP["Second uplink"]
+    classDef cato fill:#00467F,stroke:#0078D4,color:#FFFFFF
+    class W1,L1,M,W2,CLOUD cato
+```
+
+Solid lines show required connections. Dotted lines show optional ones. The names come from the [configuration template](config.example.yaml). Replace them with your host's interface names.
 
 ## Before you start
 
@@ -33,9 +96,7 @@ Resolve any failures affecting KVM acceleration before deploying. Run the instal
 
 ## Quick start
 
-### 1. Identify the WAN and LAN interfaces
-
-Copy the project directory to Ubuntu and open a terminal in that directory. Check the interface names, addresses and routes on this host.
+After [installing the dependencies](#install-dependencies), open the project directory on Ubuntu. Identify the WAN uplink, dedicated LAN port and SSH route.
 
 ```bash
 ip -br link
@@ -43,28 +104,33 @@ ip -br address
 ip -4 route show
 ```
 
-Identify the WAN uplink and a separate LAN port. Check which interface carries your SSH session. The [template](config.example.yaml) uses the following example layout.
-
-```text
-vSocket WAN1 ── kvmwan1 ── NAT via ens3 ── Internet / Cato Cloud
-        LAN1 ── kvmlan1 ── ens4 ────────── LAN
-        MGMT ── kvmmgmt ────────────────── Ubuntu host (optional)
-        WAN2 ── separate NAT network ───── second uplink (optional)
-```
-
-### 2. Configure the site
-
-The installer reads `config.yaml` beside [kvm-vsocket.py](kvm-vsocket.py). This command creates a private copy only if the file is missing.
+Create a private configuration beside the installer. This preserves an existing `config.yaml`. For IBM Cloud, start with the [platform guide](docs/ibm-cloud.md).
 
 ```bash
 chmod +x kvm-vsocket.py
 test -e config.yaml || install -m 600 config.example.yaml config.yaml
 ```
 
-> [!IMPORTANT]
-> Edit only your local `config.yaml`. In a Git checkout, run `git ls-files -- config.yaml` before entering the serial. If it prints a filename, the file is still tracked. Keep the serial, seed ISO and console logs private.
+Edit `config.yaml` with your [image path, site serial and network settings](#configuration). Keep the serial out of tracked files. Preview the plan without running any deployment commands.
 
-Open `config.yaml` in your editor and review these fields before first boot.
+```bash
+./kvm-vsocket.py create --show-commands
+```
+
+> [!WARNING]
+> Creating a missing LAN bridge can apply Netplan across the host. Arrange recovery console access first. If the LAN port carries SSH or custom routes, configure the bridge manually and verify connectivity before continuing.
+
+Review the plan, then deploy. To inspect the networks and VM XML before first boot, use the [staged workflow](#network-management) first.
+
+```bash
+./kvm-vsocket.py create
+```
+
+Run `./kvm-vsocket.py status` and confirm the VM is running with autostart enabled. Check that the site shows **Connected** in CMA, then [verify connectivity](#deployment-verification).
+
+## Configuration
+
+The installer reads `config.yaml` beside [kvm-vsocket.py](kvm-vsocket.py). See [config.example.yaml](config.example.yaml) for all settings and comments. Review these fields before first boot.
 
 | Field | What to enter |
 | --- | --- |
@@ -76,42 +142,6 @@ Open `config.yaml` in your editor and review these fields before first boot.
 | `seed_network.LAN1` | For a static guest address, enable the [LAN1 example](#static-lan1) and match it to CMA |
 
 Check the [network ranges](#network-interfaces) against your environment. Remove the optional `mgmt` block if you do not need a management interface.
-
-### 3. Preview the deployment
-
-```bash
-./kvm-vsocket.py create --show-commands
-```
-
-Review the selected NICs, bridge names, IP ranges and disk paths. This prints a plan without running the commands. To validate the networks and inspect the generated VM XML before first boot, use the [staged workflow](#optional-network-provisioning).
-
-### 4. Deploy
-
-> [!WARNING]
-> If the LAN bridge is missing, the installer may apply Netplan across the host. Arrange recovery console access first. If the LAN port carries SSH or custom routes, configure the bridge manually and verify connectivity before continuing.
-
-```bash
-./kvm-vsocket.py create
-```
-
-### 5. Verify your deployment
-
-```bash
-./kvm-vsocket.py status
-./kvm-vsocket.py check-network
-./kvm-vsocket.py network-show
-```
-
-- [ ] **Host:** SSH still works, the LAN bridge has the expected address and its physical port has no global IP.
-- [ ] **VM:** `status` reports a running VM with autostart enabled. `check-network` passes for each configured interface.
-- [ ] **Management:** If MGMT is enabled, match its MAC to the DHCP lease on the management network in `network-show`. Open the Socket WebUI from Ubuntu.
-- [ ] **CMA:** The site shows **Connected**. WebUI access alone cannot confirm registration.
-- [ ] **LAN:** A peer can reach LAN1, and the vSocket can reach the gateway and peers. Pings establish IP reachability. Identifying the forwarding path requires additional checks.
-- [ ] **Before cutover:** Verify application traffic through Cato Cloud and the return path. Repeat network checks after a controlled reboot and DHCP renewal.
-
-To follow the serial console, run `./kvm-vsocket.py -console`. Press **Ctrl+C** to stop following the log.
-
-## Configuration
 
 ### Network interfaces
 
@@ -155,9 +185,9 @@ The installer uses `virt-install` with the tested settings from **Step 3, Option
 | Storage and NICs | Fresh QCOW2 copy, VirtIO disk and NICs, automatically assigned MAC addresses |
 | Seed | TOML `user-data` with the CMA serial on a `cidata` ISO, attached as a read-only raw SATA CD-ROM at `sdc` |
 
-### Optional network provisioning
+## Network management
 
-Use this sequence **before** `create` if you want to inspect the networks and domain XML first. Run one command at a time. The same Netplan precautions apply.
+Use this sequence **before** `create` if you want to inspect the networks and domain XML first. Run one command at a time. Confirm recovery console access before applying Netplan.
 
 | Command | Effect |
 | --- | --- |
@@ -165,7 +195,7 @@ Use this sequence **before** `create` if you want to inspect the networks and do
 | `./kvm-vsocket.py check-network` | Checks links, bridge membership, addresses, applicable LAN routes and libvirt definitions. |
 | `./kvm-vsocket.py create --dry-run` | Requires existing networks. Creates temporary media and a transient libvirt pool, then prints VM XML without starting the guest. |
 
-Review the results, then return to [Deploy](#4-deploy).
+Review the results, then run `./kvm-vsocket.py create` when ready.
 
 <details>
 <summary>What the installer checks and changes on Ubuntu</summary>
@@ -193,6 +223,29 @@ Run `./kvm-vsocket.py --help` for all options. If you use `--config PATH`, use t
 | `network-show` | Inspect routes, neighbors, forwarding settings, bridge ports, DHCP leases and VM NICs |
 | `network-destroy` | Remove installer-managed networks after releasing attachments |
 | `destroy` | Remove the managed VM, working media and installer-managed networks |
+
+## Deployment verification
+
+```bash
+./kvm-vsocket.py status
+./kvm-vsocket.py check-network
+./kvm-vsocket.py network-show
+```
+
+- [ ] **Host:** SSH still works, the LAN bridge has the expected address and its physical port has no global IP.
+- [ ] **VM:** `status` reports a running VM with autostart enabled. `check-network` passes for each configured interface.
+- [ ] **Management:** If MGMT is enabled, match its MAC to the DHCP lease on the management network in `network-show`. Open the Socket WebUI from Ubuntu.
+- [ ] **CMA:** The site shows **Connected**. WebUI access alone cannot confirm registration.
+- [ ] **LAN:** A peer can reach LAN1, and the vSocket can reach the gateway and peers. Pings establish IP reachability. Identifying the forwarding path requires additional checks.
+- [ ] **Before cutover:** Verify application traffic through Cato Cloud and the return path. Repeat network checks after a controlled reboot and DHCP renewal.
+
+To follow the serial console, run `./kvm-vsocket.py -console`. Press **Ctrl+C** to stop following the log.
+
+## Deploying on IBM Cloud
+
+The [IBM Cloud VPC guide](docs/ibm-cloud.md) covers nested virtualization support, separate WAN and LAN subnets, virtual network interface settings and cutover checks. Use the [IBM Cloud example](examples/ibm-cloud.yaml) for a new deployment and adapt the addresses to your VPC.
+
+The [lab results](docs/ibm-cloud-lab.md) document successful bidirectional VPC connectivity. They also identify the forwarding and end-to-end tests that remain open.
 
 ## Troubleshooting
 
@@ -226,7 +279,7 @@ When ready to remove the deployment, run `./kvm-vsocket.py destroy`. If the VM i
 
 The installer keeps the original QCOW2 and reused networks. It checks dependencies before removing its own networks and LAN bridge. If it removes a managed Netplan file, it reapplies the remaining configuration. Verify addresses, routes, DNS and remote access afterward. Manage the CMA site separately.
 
-## Local tests
+## Tests
 
 Run from the repository root with PyYAML installed. Tests use temporary files and mocked host commands. The XPath test also needs `xmllint` and skips when it is unavailable.
 
@@ -234,6 +287,28 @@ Run from the repository root with PyYAML installed. Tests use temporary files an
 python3 -B -m unittest discover -s tests -v
 ```
 
+## Security notes
+
+- Run the installer as a regular user. Review the script and configuration before granting `sudo` access.
+- Keep `config.yaml` private with mode `600`. In older checkouts, run `git ls-files -- config.yaml` before entering the serial. If it prints a filename, the file is still tracked.
+- The seed ISO contains the CMA serial. Keep it, working disks, console logs and vendor images out of Git. See [.gitignore](.gitignore).
+- Restrict access to the Socket WebUI. Review diagnostics for private addresses, MACs and other host details before sharing them.
+- Report security issues privately to the maintainer.
+
+## Repository layout
+
+```text
+kvm-vsocket.py             Installer and command-line interface
+config.example.yaml        Generic configuration template
+config.yaml                Private local configuration (Git ignores this file)
+examples/ibm-cloud.yaml    IBM Cloud configuration example
+docs/ibm-cloud.md          IBM Cloud VPC deployment guide
+docs/ibm-cloud-lab.md      Reference topology and validation results
+tests/test_installer.py    Local regression tests
+```
+
 ## Author and license
 
-Gustavo Albuquerque · [Apache License 2.0](LICENSE)
+Created and maintained by [Gustavo Albuquerque](https://github.com/andregca) at **Cato Networks**.
+
+Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE).
